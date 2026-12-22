@@ -100,10 +100,21 @@ pub fn is_silent_no_reply(text: &str) -> bool {
     let stripped = trimmed
         .trim_matches(|c: char| matches!(c, '`' | '*' | '_' | '~'))
         .trim();
-    let upper = stripped.to_ascii_uppercase();
+    let upper = stripped
+        .trim_end_matches('.')
+        .trim()
+        .to_ascii_uppercase();
     matches!(
         upper.as_str(),
-        "NO_REPLY" | "[[NO_REPLY]]" | "[NO_REPLY]" | "<NO_REPLY>" | "<NO_REPLY/>"
+        "NO_REPLY"
+            | "[[NO_REPLY]]"
+            | "[NO_REPLY]"
+            | "<NO_REPLY>"
+            | "<NO_REPLY/>"
+            | "[NO REPLY SENT]"
+            | "[NO REPLY NEEDED]"
+            | "(NO REPLY)"
+            | "NO REPLY NEEDED"
     )
 }
 
