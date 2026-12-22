@@ -27,12 +27,29 @@ use crate::richtext::markdown_to_richtext;
 type HmacSha256 = Hmac<Sha256>;
 
 const INTERNAL_NOTICE_PREFIXES: &[&str] = &[
-    "⚡ Interrupting current task",
-    "↪ Redirected current run",
+    "⚡ interrupting current task",
+    "↪ redirected current run",
     "[interrupt:",
-    "Stopped before this turn started.",
-    "Operation interrupted: retrying empty response",
-    "💾 Self-improvement review",
+    "stopped before this turn started.",
+    "operation interrupted: retrying empty response",
+    "💾 self-improvement review",
+];
+
+const EXACT_STATUS_PHRASES: &[&str] = &[
+    "compressing context",
+    "context compacted",
+    "context compressed",
+    "unable to compact context",
+    "failed to compact context",
+    "compacting context",
+    "compacting conversation",
+    "compacting history",
+    "compacting session",
+    "compacting memory",
+    "conversation compacted",
+    "session compacted",
+    "summarizing context",
+    "summarizing conversation",
 ];
 
 #[derive(Debug, Clone, Deserialize)]
@@ -118,9 +135,56 @@ pub fn is_silent_no_reply(text: &str) -> bool {
     )
 }
 
+const PROVIDER_ERROR_PREFIXES: &[&str] = &[
+    "⚠️ error:",
+    "⚠ error:",
+    "❌ error:",
+    "the model request failed.",
+    "cannot reach the model provider",
+    "failed to reach model provider",
+    "model provider error",
+    "provider error:",
+    "upstream provider error",
+    "llm request failed",
+    "api request failed",
+];
+
+fn line_is_internal_notice(line: &str) -> bool {
+    let lower = line.trim().to_lowercase();
+    if lower.is_empty() {
+        return true;
+    }
+    if INTERNAL_NOTICE_PREFIXES.iter().any(|p| lower.starts_with(p))
+        || PROVIDER_ERROR_PREFIXES.iter().any(|p| lower.starts_with(p))
+    {
+        return true;
+    }
+    EXACT_STATUS_PHRASES.iter().any(|phrase| {
+        if let Some(rest) = lower.strip_prefix(phrase) {
+            rest.is_empty()
+                || rest.starts_with('.')
+                || rest.starts_with('!')
+                || rest.starts_with(':')
+                || rest.starts_with('(')
+                || rest.starts_with('[')
+                || rest.starts_with('-')
+                || rest.starts_with('—')
+        } else {
+            false
+        }
+    })
+}
+
 pub fn is_internal_notice(text: &str) -> bool {
-    let s = text.trim();
-    INTERNAL_NOTICE_PREFIXES.iter().any(|p| s.starts_with(p))
+    let lines: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    if lines.is_empty() {
+        return false;
+    }
+    let first_lower = lines[0].to_lowercase();
+    if PROVIDER_ERROR_PREFIXES.iter().any(|p| first_lower.starts_with(p)) {
+        return true;
+    }
+    lines.iter().all(|l| line_is_internal_notice(l))
 }
 
 pub fn sign_webhook_body(secret: &str, body: &[u8]) -> String {
@@ -665,6 +729,8 @@ async fn handle_outbound(
         return (StatusCode::OK, Json(json!({ "ok": true, "suppressed": true })));
     }
     if is_internal_notice(&payload.content) {
+        let preview = payload.content.lines().next().unwrap_or("").trim();
+        warn!("suppressed internal health/provider notice from ZeroClaw: {}", &preview[..preview.len().min(140)]);
         return (StatusCode::OK, Json(json!({ "ok": true, "suppressed": true })));
     }
 
@@ -964,6 +1030,20 @@ mod tests {
         assert!(is_silent_no_reply("  `NO_REPLY`  "));
         assert!(is_silent_no_reply("   "));
         assert!(!is_silent_no_reply("Good morning, Joe!"));
+    }
+
+    #[test]
+    fn internal_health_and_error_notice_detection() {
+        assert!(is_internal_notice("Compressing context..."));
+        assert!(is_internal_notice("Compressing context...\n\nContext compacted."));
+        assert!(is_internal_notice("Unable to compact context."));
+        assert!(is_internal_notice(
+            "⚠️ Error: Cannot reach the model provider at https://openrouter.ai/api/v1/chat/completions.\nDetail line"
+        ));
+        assert!(is_internal_notice(
+            "The model request failed. Check the provider configuration or service status and try again."
+        ));
+        assert!(!is_internal_notice("Good afternoon, team!"));
     }
 
     #[test]
