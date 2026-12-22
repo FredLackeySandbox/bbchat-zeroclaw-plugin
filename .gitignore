@@ -1,0 +1,6 @@
+.DS_Store
+/target
+docker/data/
+.env
+.env.*
+*.log

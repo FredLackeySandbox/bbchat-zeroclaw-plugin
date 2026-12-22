@@ -1,0 +1,30 @@
+# Docker Compose stack running ZeroClaw agent(s) from the common pure-Rust
+# `bbchat-zeroclaw-base:latest` image, connected natively to the local BotBrain Chat
+# server over `botbrain-local_default`.
+#
+# Usage:
+#   docker build -t bbchat-zeroclaw-base:latest -f docker/Dockerfile .
+#   docker compose -f docker/compose.agents.yaml up -d
+
+name: bbchat-zeroclaw-agents
+
+services:
+  zeroclaw-katherine:
+    image: bbchat-zeroclaw-base:latest
+    container_name: zeroclaw-katherine
+    restart: unless-stopped
+    env_file:
+      - ./data/katherine/.env
+    volumes:
+      - ./data/katherine:/zeroclaw-data/.zeroclaw
+    environment:
+      ZEROCLAW_CONFIG_DIR: "/zeroclaw-data/.zeroclaw"
+      ZEROCLAW_WORKSPACE_DIR: "/zeroclaw-data/.zeroclaw/data"
+      TZ: "America/New_York"
+    networks:
+      - botbrain-net
+
+networks:
+  botbrain-net:
+    external: true
+    name: ${BOTBRAIN_DOCKER_NETWORK:-botbrain-local_default}
