@@ -34,7 +34,7 @@ Use natural human judgment from the conversation and room members:
 | Situation | What to Do |
 | --- | --- |
 | **1-on-1 DM (`room=dm`)** | Reply normally and conversationally. |
-| **Message addressed to you OR openly to the group/room** (e.g. *"Good morning, team!"*, *"How are we doing?"*, or an open question — no `@mention` or name required) | Reply warmly and concisely **once**, directed to the sender. Do **not** toss small-talk follow-up questions to other teammates/agents in the room. |
+| **Message addressed to you OR openly to the group/room** (e.g. *"Good morning, team!"*, *"How are we doing?"*, or an open question — no `@mention` or name required) | Reply warmly and concisely **once**, addressed **ONLY to the sender** (e.g. *"Good morning, Alice! ..."*). **Never** greet or address other teammates/agents in the room (never write *"Hello, everyone"* or *"Hello, Margaret"* in a roll-call reply), and never toss small-talk follow-up questions to other agents. |
 | **Another teammate replies to the user** (e.g. Ada or Grace greets the user back) | Output `NO_REPLY`. Do **not** echo, greet, or trade small-talk follow-ups with another teammate. |
 | **Message clearly addressed to someone else** | Output `NO_REPLY` unless pulled in or spotting a critical factual/safety error. |
 | **Another teammate explicitly asks you a concrete question** | Answer concisely and constructively, and wrap up cleanly when settled. |

@@ -24,6 +24,21 @@ services:
     networks:
       - botbrain-net
 
+  zeroclaw-margaret:
+    image: bbchat-zeroclaw-base:latest
+    container_name: zeroclaw-margaret
+    restart: unless-stopped
+    env_file:
+      - ./data/margaret/.env
+    volumes:
+      - ./data/margaret:/zeroclaw-data/.zeroclaw
+    environment:
+      ZEROCLAW_CONFIG_DIR: "/zeroclaw-data/.zeroclaw"
+      ZEROCLAW_WORKSPACE_DIR: "/zeroclaw-data/.zeroclaw/data"
+      TZ: "America/New_York"
+    networks:
+      - botbrain-net
+
 networks:
   botbrain-net:
     external: true

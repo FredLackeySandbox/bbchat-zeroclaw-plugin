@@ -580,10 +580,17 @@ impl SharedState {
         }
 
         let route_key = encode_route_key(&channel_id, effective_thread.as_deref());
-        let sender_key = if !author.handle.is_empty() {
-            author.handle.clone()
+        // In 1-on-1 DMs use the sender's handle; in shared rooms (Group DMs / channels)
+        // use a stable shared room sender key so ZeroClaw keeps all participants in the
+        // SAME room session instead of splitting conversation history per speaker!
+        let sender_key = if is_direct_1on1 {
+            if !author.handle.is_empty() {
+                author.handle.clone()
+            } else {
+                author_id.clone()
+            }
         } else {
-            author_id.clone()
+            "room".to_string()
         };
 
         {
