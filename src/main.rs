@@ -94,6 +94,7 @@ struct SharedState {
     dedup_order: RwLock<VecDeque<String>>,
     participated_threads: RwLock<HashSet<String>>,
     backfilled_threads: RwLock<HashSet<String>>,
+    initialized_sessions: RwLock<HashMap<String, String>>,
     unmentioned_reply_times: RwLock<HashMap<String, Vec<Instant>>>,
     /// Maps ZeroClaw thread_id (and fallback sender handle) -> BotBrain Chat channel + optional thread_root_id
     route_table: RwLock<HashMap<String, RouteTarget>>,
@@ -448,30 +449,56 @@ impl SharedState {
         &self,
         ch: &ChannelInfo,
         author: &UserInfo,
-        msg_id: &str,
+        _msg_id: &str,
         explicit_mentions: &[String],
         thread_root_id: Option<&str>,
     ) -> String {
+        let slug = ch.name.trim().trim_start_matches('#');
+        let id_part = if ch.id.is_empty() {
+            String::new()
+        } else {
+            format!(" id={}", ch.id)
+        };
         let room_label = match ch.kind.as_str() {
-            "direct" => "dm".to_string(),
-            "group_direct" => format!("group_dm (\"{}\")", ch.name),
-            "private" => format!("private_channel (#{})", ch.name),
-            _ => format!("channel (#{})", ch.name),
+            "direct" => format!("dm{id_part}"),
+            "group_direct" => format!("group_dm{id_part}"),
+            "private" => {
+                let base = if slug.is_empty() {
+                    "private".to_string()
+                } else {
+                    format!("private:#{slug}")
+                };
+                format!("{base}{id_part}")
+            }
+            other => {
+                let base = if slug.is_empty() {
+                    other.to_string()
+                } else {
+                    format!("#{slug}")
+                };
+                format!("{base}{id_part}")
+            }
         };
 
-        let mut member_labels = Vec::new();
-        for uid in ch.member_ids.iter().take(12) {
-            let u = self.get_user(uid).await;
-            if !u.display_name.is_empty() && !u.handle.is_empty() {
-                member_labels.push(format!("{} (@{})", u.display_name, u.handle));
-            } else if !u.handle.is_empty() {
-                member_labels.push(format!("@{}", u.handle));
-            }
-        }
-        let members_str = if member_labels.is_empty() {
-            "unknown".to_string()
+        let members_str = if ch.member_ids.len() > 20 {
+            format!("{} members", ch.member_ids.len())
         } else {
-            member_labels.join(", ")
+            let mut member_labels = Vec::new();
+            for uid in &ch.member_ids {
+                let u = self.get_user(uid).await;
+                if !u.display_name.is_empty() && !u.handle.is_empty() {
+                    member_labels.push(format!("{} (@{})", u.display_name, u.handle));
+                } else if !u.handle.is_empty() {
+                    member_labels.push(format!("@{}", u.handle));
+                }
+            }
+            member_labels.sort();
+            member_labels.dedup();
+            if member_labels.is_empty() {
+                "unknown".to_string()
+            } else {
+                member_labels.join(", ")
+            }
         };
 
         let sender_name = if !author.display_name.is_empty() {
@@ -495,19 +522,41 @@ impl SharedState {
             "me".to_string()
         };
 
-        let mentions_part = if explicit_mentions.is_empty() {
-            String::new()
-        } else {
-            format!(" | mentions={}", explicit_mentions.join(", "))
+        let session_key = match thread_root_id {
+            Some(r) => format!("{}:thread:{r}", ch.id),
+            None => ch.id.clone(),
         };
-        let scope_str = match thread_root_id {
-            Some(r) => format!("thread (root={r})"),
-            None => "top-level".to_string(),
+        let prev_sig = {
+            let mut map = self.initialized_sessions.write().await;
+            map.insert(session_key, members_str.clone())
         };
 
-        format!(
-            "[bbchat context: you={my_tag} | room={room_label} | members={members_str} | sender={sender_str} | message_id={msg_id}{mentions_part} | scope={scope_str}]\n"
-        )
+        let mut lines = Vec::new();
+        match prev_sig {
+            None => {
+                let thread_part = match thread_root_id {
+                    Some(r) => format!(" | thread={r}"),
+                    None => String::new(),
+                };
+                lines.push(format!(
+                    "[bbchat session: you={my_tag} | room={room_label} | members={members_str}{thread_part}]"
+                ));
+            }
+            Some(prev) if prev != members_str => {
+                lines.push(format!("[bbchat members: {members_str}]"));
+            }
+            _ => {}
+        }
+
+        if !explicit_mentions.is_empty() {
+            lines.push(format!("[mentions: {}]", explicit_mentions.join(", ")));
+        }
+
+        if lines.is_empty() {
+            format!("{sender_str}: ")
+        } else {
+            format!("{}\n{sender_str}: ", lines.join("\n"))
+        }
     }
 
     async fn handle_inbound_message(self: &Arc<Self>, msg: Value) {
@@ -948,6 +997,7 @@ async fn main() {
         dedup_order: RwLock::new(VecDeque::new()),
         participated_threads: RwLock::new(HashSet::new()),
         backfilled_threads: RwLock::new(HashSet::new()),
+        initialized_sessions: RwLock::new(HashMap::new()),
         unmentioned_reply_times: RwLock::new(HashMap::new()),
         route_table: RwLock::new(HashMap::new()),
     });

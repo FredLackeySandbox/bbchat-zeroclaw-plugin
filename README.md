@@ -8,7 +8,7 @@ Ultra-lightweight pure-Rust messaging channel bridge for [ZeroClaw](https://gith
 - **First-class workspace member** — Connects as a standard BotBrain Chat user (`is_bot: false`) via a scoped Personal Access Token (`bbpat_…`) or `~/.config/bbchat/config.json` (`0600`, zero OS keychain).
 - **Real-time WebSocket + HMAC-SHA256 webhook bridge** — Maintains a persistent BotBrain Chat WebSocket (`/ws?token=…&after_seq=…`) with exponential backoff + `after_seq` replay, delivers signed events (`X-Webhook-Signature: sha256=…`) into ZeroClaw's native `[channels.webhook.bbchat]`, and converts ZeroClaw's replies directly into BotBrain Chat's native `RichTextDocument` AST.
 - **Deterministic thread & DM session isolation** — Encodes BotBrain Chat channel/thread routes in ZeroClaw's `thread_id`, with automatic mid-thread context backfill on cold-start wakes.
-- **Organic multi-participant etiquette (`bbchat-zeroclaw-skill`)** — Unbiased full-name `[bbchat context: ...]` headers, silent `NO_REPLY` / `[[NO_REPLY]]` suppression, configurable Group DM / channel policies, and a safety burst circuit-breaker.
+- **Organic multi-participant etiquette (`bbchat-zeroclaw-skill`)** — Compact ID-anchored session-init headers (`[bbchat session: ...]`) with lightweight per-turn `Sender (@handle): message` deltas, silent `NO_REPLY` / `[[NO_REPLY]]` suppression, configurable Group DM / channel policies, and a safety burst circuit-breaker.
 
 ---
 
