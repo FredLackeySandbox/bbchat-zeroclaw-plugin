@@ -33,6 +33,15 @@ const INTERNAL_NOTICE_PREFIXES: &[&str] = &[
     "stopped before this turn started.",
     "operation interrupted: retrying empty response",
     "💾 self-improvement review",
+    "⚠️ hermes is shutting down",
+    "⚠ hermes is shutting down",
+    "hermes is shutting down",
+    "♻️ gateway online",
+    "♻ gateway online",
+    "gateway online —",
+    "gateway online -",
+    "gateway restarting",
+    "gateway shutting down",
 ];
 
 const EXACT_STATUS_PHRASES: &[&str] = &[
@@ -196,9 +205,9 @@ pub fn sign_webhook_body(secret: &str, body: &[u8]) -> String {
 }
 
 fn mentions_handle(plain_text: &str, body: Option<&Value>, handle: &str, user_id: &str) -> bool {
-    if !handle.is_empty() {
-        let lower = plain_text.to_lowercase();
-        let needle = format!("@{}", handle.to_lowercase());
+    let lower = plain_text.to_lowercase();
+    let has_token = |tok: &str| -> bool {
+        let needle = format!("@{tok}");
         for (idx, _) in lower.match_indices(&needle) {
             let before_ok = idx == 0
                 || !lower.as_bytes()[idx - 1].is_ascii_alphanumeric()
@@ -211,6 +220,13 @@ fn mentions_handle(plain_text: &str, body: Option<&Value>, handle: &str, user_id
                 return true;
             }
         }
+        false
+    };
+    if !handle.is_empty() && has_token(&handle.to_lowercase()) {
+        return true;
+    }
+    if has_token("channel") || has_token("here") || has_token("everyone") {
+        return true;
     }
     if !user_id.is_empty() {
         if let Some(b) = body {
@@ -623,6 +639,12 @@ impl SharedState {
 
         let bot_handle = self.bot_handle.read().await.clone();
         let bot_user_id = self.bot_user_id.read().await.clone();
+        if !bot_user_id.is_empty()
+            && !ch.member_ids.is_empty()
+            && !ch.member_ids.iter().any(|id| id == &bot_user_id)
+        {
+            return;
+        }
         let has_mention = mentions_handle(&plain_text, msg.get("body"), &bot_handle, &bot_user_id);
         let all_mentions = extract_all_mentions(&plain_text);
 
