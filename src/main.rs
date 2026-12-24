@@ -42,6 +42,11 @@ const INTERNAL_NOTICE_PREFIXES: &[&str] = &[
     "gateway online -",
     "gateway restarting",
     "gateway shutting down",
+    "⏳ too many messages are already waiting",
+    "too many messages are already waiting",
+    "(response formatting failed, plain text:) ⏳ too many messages",
+    "this conversation has too many pending messages",
+    "too many pending messages; this one was dropped",
 ];
 
 const EXACT_STATUS_PHRASES: &[&str] = &[
