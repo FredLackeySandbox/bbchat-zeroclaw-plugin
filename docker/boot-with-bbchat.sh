@@ -8,10 +8,14 @@ set -eu
 CONFIG_DIR="${ZEROCLAW_CONFIG_DIR:-/zeroclaw-data/.zeroclaw}"
 WORKSPACE_DIR="${ZEROCLAW_WORKSPACE_DIR:-${CONFIG_DIR}/data}"
 SKILL_DIR="${WORKSPACE_DIR}/skills/bbchat-zeroclaw-skill"
+ETIQUETTE_SKILL_DIR="${WORKSPACE_DIR}/skills/bbchat-etiquette"
 
-mkdir -p "${SKILL_DIR}"
+mkdir -p "${SKILL_DIR}" "${ETIQUETTE_SKILL_DIR}"
 cp /opt/bbchat-zeroclaw-src/skills/bbchat-zeroclaw-skill/SKILL.md "${SKILL_DIR}/SKILL.md"
-echo "[bbchat-zeroclaw-boot] Synced skill -> ${SKILL_DIR}/SKILL.md"
+if [ -f /opt/bbchat-zeroclaw-src/skills/bbchat-etiquette/SKILL.md ]; then
+  cp /opt/bbchat-zeroclaw-src/skills/bbchat-etiquette/SKILL.md "${ETIQUETTE_SKILL_DIR}/SKILL.md"
+fi
+echo "[bbchat-zeroclaw-boot] Synced skills -> ${SKILL_DIR}/SKILL.md, ${ETIQUETTE_SKILL_DIR}/SKILL.md"
 
 zeroclaw --config-dir "${CONFIG_DIR}" -v --log-level info daemon &
 ZC_PID=$!

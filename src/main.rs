@@ -15,7 +15,7 @@ use reqwest::Client;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::Sha256;
-use tokio::sync::RwLock;
+use tokio::sync::{mpsc, Mutex, Notify, RwLock};
 use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tracing::{debug, error, info, warn};
@@ -90,10 +90,39 @@ fn default_kind() -> String {
     "public".to_string()
 }
 
+#[derive(Debug, Clone, Deserialize)]
+struct ActiveTyper {
+    #[serde(default)]
+    user_id: String,
+    #[serde(default)]
+    handle: String,
+    #[serde(default)]
+    display_name: String,
+}
+
 #[derive(Debug, Clone)]
 struct RouteTarget {
     channel_id: String,
     thread_root_id: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct PendingInboundItem {
+    msg_id: String,
+    author_id: String,
+    author: UserInfo,
+    channel: ChannelInfo,
+    thread_root_id: Option<String>,
+    effective_thread: Option<String>,
+    plain_text: String,
+    all_mentions: Vec<String>,
+    direct_mention: bool,
+    created_at: String,
+}
+
+struct PendingRoomBatch {
+    items: Vec<PendingInboundItem>,
+    wake_now: Arc<Notify>,
 }
 
 struct SharedState {
@@ -110,6 +139,12 @@ struct SharedState {
     backfilled_threads: RwLock<HashSet<String>>,
     initialized_sessions: RwLock<HashMap<String, String>>,
     unmentioned_reply_times: RwLock<HashMap<String, Vec<Instant>>>,
+    last_spoke_at: RwLock<HashMap<String, Instant>>,
+    peer_typing: RwLock<HashMap<String, HashMap<String, Instant>>>,
+    last_inbound_msg_id: RwLock<HashMap<String, String>>,
+    room_locks: RwLock<HashMap<String, Arc<Mutex<()>>>>,
+    pending_batches: Mutex<HashMap<String, PendingRoomBatch>>,
+    ws_typing_tx: RwLock<Option<mpsc::UnboundedSender<String>>>,
     /// Maps ZeroClaw thread_id (and fallback sender handle) -> BotBrain Chat channel + optional thread_root_id
     route_table: RwLock<HashMap<String, RouteTarget>>,
 }
@@ -148,6 +183,89 @@ pub fn is_silent_no_reply(text: &str) -> bool {
             | "(NO REPLY)"
             | "NO REPLY NEEDED"
     )
+}
+
+fn emoji_to_shortcode(emoji: &str) -> Option<&'static str> {
+    match emoji {
+        "👍" => Some("thumbsup"),
+        "👎" => Some("thumbsdown"),
+        "✅" => Some("white_check_mark"),
+        "🔥" => Some("fire"),
+        "🎉" => Some("tada"),
+        "❤️" | "❤" => Some("heart"),
+        "👀" => Some("eyes"),
+        "🚀" => Some("rocket"),
+        "🙌" => Some("raised_hands"),
+        "💡" => Some("bulb"),
+        "👏" => Some("clap"),
+        "😄" => Some("smile"),
+        "🤔" => Some("thinking_face"),
+        _ => None,
+    }
+}
+
+fn shortcode_to_emoji(sc: &str) -> &'static str {
+    match sc {
+        "thumbsup" | "+1" => "👍",
+        "thumbsdown" | "-1" => "👎",
+        "white_check_mark" => "✅",
+        "fire" => "🔥",
+        "tada" => "🎉",
+        "heart" => "❤️",
+        "eyes" => "👀",
+        "rocket" => "🚀",
+        "raised_hands" => "🙌",
+        "bulb" => "💡",
+        "clap" => "👏",
+        "smile" => "😄",
+        "thinking_face" => "🤔",
+        _ => "👍",
+    }
+}
+
+pub fn extract_reaction_directive(raw: &str) -> (Option<(String, String)>, String) {
+    let mut reaction: Option<(String, String)> = None;
+    let mut remaining = String::with_capacity(raw.len());
+    let mut rest = raw;
+
+    while let Some(start) = rest.find("[[") {
+        remaining.push_str(&rest[..start]);
+        let after_open = &rest[start + 2..];
+        if let Some(end) = after_open.find("]]") {
+            let inner = after_open[..end].trim();
+            let upper = inner.to_ascii_uppercase();
+            if let Some(colon_pos) = upper.find(':') {
+                let lhs = upper[..colon_pos].trim();
+                if lhs == "REACT" {
+                    let val = inner[colon_pos + 1..].trim().trim_matches(':').trim();
+                    if !val.is_empty() && reaction.is_none() {
+                        if let Some(sc) = emoji_to_shortcode(val) {
+                            reaction = Some((val.to_string(), sc.to_string()));
+                        } else {
+                            let sc = val
+                                .to_ascii_lowercase()
+                                .split_whitespace()
+                                .collect::<Vec<_>>()
+                                .join("_");
+                            let emoji = shortcode_to_emoji(&sc).to_string();
+                            reaction = Some((emoji, sc));
+                        }
+                    }
+                    rest = &after_open[end + 2..];
+                    continue;
+                }
+            }
+        }
+        remaining.push_str("[[");
+        rest = after_open;
+    }
+    remaining.push_str(rest);
+    let cleaned = remaining
+        .trim()
+        .trim_matches('`')
+        .trim()
+        .to_string();
+    (reaction, cleaned)
 }
 
 const PROVIDER_ERROR_PREFIXES: &[&str] = &[
@@ -209,28 +327,39 @@ pub fn sign_webhook_body(secret: &str, body: &[u8]) -> String {
     format!("sha256={}", hex::encode(mac.finalize().into_bytes()))
 }
 
-fn mentions_handle(plain_text: &str, body: Option<&Value>, handle: &str, user_id: &str) -> bool {
-    let lower = plain_text.to_lowercase();
-    let has_token = |tok: &str| -> bool {
-        let needle = format!("@{tok}");
-        for (idx, _) in lower.match_indices(&needle) {
-            let before_ok = idx == 0
-                || !lower.as_bytes()[idx - 1].is_ascii_alphanumeric()
-                    && lower.as_bytes()[idx - 1] != b'_';
-            let after_idx = idx + needle.len();
-            let after_ok = after_idx >= lower.len()
-                || (!lower.as_bytes()[after_idx].is_ascii_alphanumeric()
-                    && lower.as_bytes()[after_idx] != b'_');
-            if before_ok && after_ok {
-                return true;
-            }
-        }
-        false
-    };
-    if !handle.is_empty() && has_token(&handle.to_lowercase()) {
-        return true;
+fn rand_unit() -> f64 {
+    let v = (Uuid::new_v4().as_u128() & 0x001f_ffff_ffff_ffff) as u64;
+    (v as f64) / ((1u64 << 53) as f64)
+}
+
+fn has_at_token(lower: &str, tok: &str) -> bool {
+    if tok.is_empty() {
+        return false;
     }
-    if has_token("channel") || has_token("here") || has_token("everyone") {
+    let needle = format!("@{tok}");
+    for (idx, _) in lower.match_indices(&needle) {
+        let before_ok = idx == 0
+            || (!lower.as_bytes()[idx - 1].is_ascii_alphanumeric()
+                && lower.as_bytes()[idx - 1] != b'_');
+        let after_idx = idx + needle.len();
+        let after_ok = after_idx >= lower.len()
+            || (!lower.as_bytes()[after_idx].is_ascii_alphanumeric()
+                && lower.as_bytes()[after_idx] != b'_');
+        if before_ok && after_ok {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn is_direct_mention(
+    plain_text: &str,
+    body: Option<&Value>,
+    handle: &str,
+    user_id: &str,
+) -> bool {
+    let lower = plain_text.to_lowercase();
+    if !handle.is_empty() && has_at_token(&lower, &handle.to_lowercase()) {
         return true;
     }
     if !user_id.is_empty() {
@@ -243,6 +372,66 @@ fn mentions_handle(plain_text: &str, body: Option<&Value>, handle: &str, user_id
         }
     }
     false
+}
+
+pub fn is_mentioned(
+    plain_text: &str,
+    body: Option<&Value>,
+    handle: &str,
+    user_id: &str,
+) -> bool {
+    if is_direct_mention(plain_text, body, handle, user_id) {
+        return true;
+    }
+    let lower = plain_text.to_lowercase();
+    has_at_token(&lower, "channel")
+        || has_at_token(&lower, "here")
+        || has_at_token(&lower, "everyone")
+}
+
+pub fn compute_stagger_delay_ms(
+    is_direct: bool,
+    is_direct_mention: bool,
+    recently_participated: bool,
+    min_ms: u64,
+    max_ms: u64,
+    unit_rnd: f64,
+) -> u64 {
+    if is_direct || is_direct_mention {
+        return 0;
+    }
+    let rnd = unit_rnd.clamp(0.0, 1.0);
+    if recently_participated {
+        let lo = 1200.0;
+        let hi = 3500.0;
+        return (lo + rnd * (hi - lo)).round() as u64;
+    }
+    let lo = min_ms as f64;
+    let hi = max_ms.max(min_ms) as f64;
+    (lo + rnd * (hi - lo)).round() as u64
+}
+
+pub fn format_live_room_tail(room_update_lines: &[String], active_typers: &[String]) -> String {
+    let mut lines = Vec::new();
+    if !room_update_lines.is_empty() {
+        lines.push("[room activity while you waited]".to_string());
+        lines.extend(room_update_lines.iter().cloned());
+        lines.push(
+            "[etiquette check: if a teammate already covered this, react with [[REACT:👍]] or output NO_REPLY instead of repeating them.]"
+                .to_string(),
+        );
+    }
+    if !active_typers.is_empty() {
+        lines.push(format!("[currently typing: {}]", active_typers.join(", ")));
+    }
+    lines.join("\n")
+}
+
+fn make_room_key(channel_id: &str, thread_root_id: Option<&str>) -> String {
+    match thread_root_id {
+        Some(t) if !t.is_empty() => format!("{channel_id}:thread:{t}"),
+        _ => channel_id.to_string(),
+    }
 }
 
 fn extract_all_mentions(plain_text: &str) -> Vec<String> {
@@ -580,6 +769,355 @@ impl SharedState {
         }
     }
 
+    async fn get_active_typers(
+        &self,
+        channel_id: &str,
+        thread_root_id: Option<&str>,
+    ) -> Vec<ActiveTyper> {
+        let path = match thread_root_id {
+            Some(tid) if !tid.is_empty() => {
+                format!("/v1/channels/{channel_id}/typing?thread_root_id={tid}")
+            }
+            _ => format!("/v1/channels/{channel_id}/typing"),
+        };
+        let Ok(val) = self.api_get(&path).await else {
+            return Vec::new();
+        };
+        val.get("typers")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|item| serde_json::from_value::<ActiveTyper>(item.clone()).ok())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    async fn send_typing(&self, channel_id: &str, thread_root_id: Option<&str>) {
+        if let Some(tx) = self.ws_typing_tx.read().await.as_ref() {
+            let frame = json!({
+                "type": "typing",
+                "channel_id": channel_id,
+                "thread_root_id": thread_root_id,
+            });
+            if tx.send(frame.to_string()).is_ok() {
+                return;
+            }
+        }
+        let path = format!("/v1/channels/{channel_id}/typing");
+        let body = json!({ "thread_root_id": thread_root_id });
+        let _ = self.api_post(&path, &body).await;
+    }
+
+    async fn is_peer_typing(
+        &self,
+        room_key: &str,
+        channel_id: &str,
+        thread_root_id: Option<&str>,
+    ) -> bool {
+        let now = Instant::now();
+        {
+            let mut map = self.peer_typing.write().await;
+            if let Some(entry) = map.get_mut(room_key) {
+                entry.retain(|_, exp| *exp > now);
+                if !entry.is_empty() {
+                    return true;
+                }
+                map.remove(room_key);
+            }
+        }
+        let bot_uid = self.bot_user_id.read().await.clone();
+        let typers = self.get_active_typers(channel_id, thread_root_id).await;
+        typers.iter().any(|t| !t.user_id.is_empty() && t.user_id != bot_uid)
+    }
+
+    async fn get_room_lock(&self, room_key: &str) -> Arc<Mutex<()>> {
+        if let Some(lock) = self.room_locks.read().await.get(room_key).cloned() {
+            return lock;
+        }
+        let mut map = self.room_locks.write().await;
+        map.entry(room_key.to_string())
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
+    }
+
+    async fn fetch_live_room_snapshot(
+        &self,
+        channel_id: &str,
+        thread_root_id: Option<&str>,
+        exclude_ids: &HashSet<String>,
+        oldest_created_at: &str,
+    ) -> (Vec<String>, Vec<String>) {
+        let bot_uid = self.bot_user_id.read().await.clone();
+        let msgs_fut = async {
+            if let Some(root) = thread_root_id {
+                let path = format!("/v1/messages/{root}?include_thread=true");
+                match self.api_get(&path).await {
+                    Ok(data) => {
+                        let mut out = Vec::new();
+                        if let Some(m) = data.get("message") {
+                            out.push(m.clone());
+                        }
+                        if let Some(arr) = data.get("replies").and_then(|v| v.as_array()) {
+                            out.extend(arr.iter().cloned());
+                        }
+                        out
+                    }
+                    Err(_) => Vec::new(),
+                }
+            } else {
+                let path = format!("/v1/channels/{channel_id}/messages?limit=15");
+                match self.api_get(&path).await {
+                    Ok(val) => val
+                        .as_array()
+                        .cloned()
+                        .or_else(|| val.get("messages").and_then(|v| v.as_array()).cloned())
+                        .unwrap_or_default(),
+                    Err(_) => Vec::new(),
+                }
+            }
+        };
+        let typers_fut = self.get_active_typers(channel_id, thread_root_id);
+        let (mut msgs, typers) = tokio::join!(msgs_fut, typers_fut);
+
+        msgs.retain(|m| {
+            let id = m.get("id").and_then(|v| v.as_str()).unwrap_or("");
+            if id.is_empty() || exclude_ids.contains(id) {
+                return false;
+            }
+            if !oldest_created_at.is_empty() {
+                if let Some(ca) = m.get("created_at").and_then(|v| v.as_str()) {
+                    if ca < oldest_created_at {
+                        return false;
+                    }
+                }
+            }
+            true
+        });
+        msgs.sort_by(|a, b| {
+            let ca = a.get("created_at").and_then(|v| v.as_str()).unwrap_or("");
+            let cb = b.get("created_at").and_then(|v| v.as_str()).unwrap_or("");
+            ca.cmp(cb)
+        });
+
+        let start = msgs.len().saturating_sub(8);
+        let mut room_update_lines = Vec::new();
+        for m in &msgs[start..] {
+            let txt = m
+                .get("plain_text")
+                .or_else(|| m.get("text"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            if txt.is_empty() || is_internal_notice(txt) {
+                continue;
+            }
+            let aid = m
+                .get("author_id")
+                .or_else(|| m.get("sender_id"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let u = self.get_user(aid).await;
+            let who = if !u.display_name.is_empty() {
+                u.display_name
+            } else {
+                u.handle.clone()
+            };
+            if !u.handle.is_empty() {
+                room_update_lines.push(format!("- {who} (@{}): {txt}", u.handle));
+            } else {
+                room_update_lines.push(format!("- {who}: {txt}"));
+            }
+        }
+
+        let active_typers = typers
+            .into_iter()
+            .filter(|t| !t.user_id.is_empty() && t.user_id != bot_uid)
+            .map(|t| {
+                let dn = if !t.display_name.is_empty() {
+                    t.display_name
+                } else {
+                    t.handle.clone()
+                };
+                format!("{dn} (@{})", t.handle)
+            })
+            .collect();
+
+        (room_update_lines, active_typers)
+    }
+
+    async fn dispatch_batch(self: &Arc<Self>, room_key: &str, items: Vec<PendingInboundItem>) {
+        if items.is_empty() {
+            return;
+        }
+        let room_lock = self.get_room_lock(room_key).await;
+        let _guard = room_lock.lock().await;
+
+        let latest = items.last().unwrap().clone();
+        let ch = latest.channel.clone();
+        let channel_id = ch.id.clone();
+        let is_direct_1on1 = ch.kind == "direct";
+        let thread_root_id = latest.thread_root_id.clone();
+        let effective_thread = latest.effective_thread.clone();
+
+        let mut content = if items.len() == 1 {
+            let mut body = latest.plain_text.clone();
+            if let Some(ref root) = thread_root_id {
+                let prefix = self.fetch_thread_backfill(root, &latest.msg_id).await;
+                if !prefix.is_empty() {
+                    body = format!("{prefix}{body}");
+                }
+                self.participated_threads.write().await.insert(root.clone());
+            } else if let Some(ref eff) = effective_thread {
+                self.participated_threads.write().await.insert(eff.clone());
+                self.backfilled_threads.write().await.insert(eff.clone());
+            }
+            if !is_direct_1on1 {
+                let header = self
+                    .build_room_context_header(
+                        &ch,
+                        &latest.author,
+                        &latest.msg_id,
+                        &latest.all_mentions,
+                        thread_root_id.as_deref(),
+                    )
+                    .await;
+                format!("{header}{body}")
+            } else {
+                body
+            }
+        } else {
+            let mut all_mentions = Vec::new();
+            let mut seen_m = HashSet::new();
+            let mut batch_lines = Vec::new();
+            for it in &items {
+                for m in &it.all_mentions {
+                    if seen_m.insert(m.clone()) {
+                        all_mentions.push(m.clone());
+                    }
+                }
+                let who = if !it.author.display_name.is_empty() {
+                    &it.author.display_name
+                } else {
+                    &it.author.handle
+                };
+                let label = if !it.author.handle.is_empty() {
+                    format!("{who} (@{})", it.author.handle)
+                } else {
+                    who.to_string()
+                };
+                batch_lines.push(format!("- {label}: {}", it.plain_text));
+            }
+            if let Some(ref root) = thread_root_id {
+                self.participated_threads.write().await.insert(root.clone());
+            } else if let Some(ref eff) = effective_thread {
+                self.participated_threads.write().await.insert(eff.clone());
+                self.backfilled_threads.write().await.insert(eff.clone());
+            }
+            let header = self
+                .build_room_context_header(
+                    &ch,
+                    &latest.author,
+                    &latest.msg_id,
+                    &all_mentions,
+                    thread_root_id.as_deref(),
+                )
+                .await;
+            let trimmed_header = header
+                .rsplit_once('\n')
+                .map(|(h, _)| format!("{h}\n"))
+                .unwrap_or_default();
+            format!("{trimmed_header}{}", batch_lines.join("\n"))
+        };
+
+        if !is_direct_1on1 {
+            let exclude_ids: HashSet<String> = items.iter().map(|i| i.msg_id.clone()).collect();
+            let oldest_created_at = items
+                .iter()
+                .map(|i| i.created_at.as_str())
+                .filter(|s| !s.is_empty())
+                .min()
+                .unwrap_or("");
+            let (room_update_lines, active_typers) = self
+                .fetch_live_room_snapshot(
+                    &channel_id,
+                    thread_root_id.as_deref(),
+                    &exclude_ids,
+                    oldest_created_at,
+                )
+                .await;
+            let tail = format_live_room_tail(&room_update_lines, &active_typers);
+            if !tail.is_empty() {
+                content = format!("{content}\n{tail}");
+            }
+        }
+
+        let route_key = encode_route_key(&channel_id, effective_thread.as_deref());
+        let sender_key = if is_direct_1on1 {
+            if !latest.author.handle.is_empty() {
+                latest.author.handle.clone()
+            } else {
+                latest.author_id.clone()
+            }
+        } else {
+            "room".to_string()
+        };
+
+        {
+            let mut rt = self.route_table.write().await;
+            let target = RouteTarget {
+                channel_id: channel_id.clone(),
+                thread_root_id: effective_thread.clone(),
+            };
+            rt.insert(route_key.clone(), target.clone());
+            rt.insert(sender_key.clone(), target);
+        }
+        {
+            let mut last_ids = self.last_inbound_msg_id.write().await;
+            last_ids.insert(route_key.clone(), latest.msg_id.clone());
+            last_ids.insert(room_key.to_string(), latest.msg_id.clone());
+        }
+
+        // Emit typing right before invoking ZeroClaw
+        self.send_typing(&channel_id, effective_thread.as_deref()).await;
+
+        let payload = json!({
+            "sender": sender_key,
+            "content": content,
+            "thread_id": route_key,
+        });
+        let raw_bytes = match serde_json::to_vec(&payload) {
+            Ok(b) => b,
+            Err(e) => {
+                error!("failed to serialize webhook payload: {e}");
+                return;
+            }
+        };
+        let sig = sign_webhook_body(&self.cfg.zeroclaw_webhook_secret, &raw_bytes);
+
+        match self
+            .http
+            .post(&self.cfg.zeroclaw_webhook_url)
+            .header("Content-Type", "application/json")
+            .header("X-Webhook-Signature", sig)
+            .body(raw_bytes)
+            .send()
+            .await
+        {
+            Ok(resp) if resp.status().is_success() => {
+                debug!("forwarded message {} -> ZeroClaw ({})", latest.msg_id, resp.status());
+            }
+            Ok(resp) => {
+                let st = resp.status();
+                let txt = resp.text().await.unwrap_or_default();
+                warn!("ZeroClaw webhook returned HTTP {st}: {}", &txt[..txt.len().min(300)]);
+            }
+            Err(e) => {
+                warn!("failed to deliver message {} to ZeroClaw webhook: {e}", latest.msg_id);
+            }
+        }
+    }
+
     async fn handle_inbound_message(self: &Arc<Self>, msg: Value) {
         let msg_id = msg.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
         let author_id = msg
@@ -650,7 +1188,8 @@ impl SharedState {
         {
             return;
         }
-        let has_mention = mentions_handle(&plain_text, msg.get("body"), &bot_handle, &bot_user_id);
+        let direct_mention = is_direct_mention(&plain_text, msg.get("body"), &bot_handle, &bot_user_id);
+        let has_mention = direct_mention || is_mentioned(&plain_text, msg.get("body"), &bot_handle, &bot_user_id);
         let all_mentions = extract_all_mentions(&plain_text);
 
         let in_participated_thread = if let Some(ref root) = thread_root_id {
@@ -675,9 +1214,15 @@ impl SharedState {
             }
         }
 
+        let room_key = make_room_key(&channel_id, thread_root_id.as_deref());
+        // Clear author from local active typers now that they sent a message
+        if let Some(entry) = self.peer_typing.write().await.get_mut(&room_key) {
+            entry.remove(&author_id);
+        }
+
         // Safety burst circuit-breaker for unmentioned wakes in shared rooms
         let bucket = thread_root_id.clone().unwrap_or_else(|| channel_id.clone());
-        if has_mention {
+        if direct_mention {
             self.unmentioned_reply_times.write().await.remove(&bucket);
         } else if !is_direct_1on1 && self.cfg.max_unmentioned_burst > 0 {
             let mut map = self.unmentioned_reply_times.write().await;
@@ -704,90 +1249,127 @@ impl SharedState {
             None
         };
 
-        let mut content = plain_text.clone();
-        if let Some(ref root) = thread_root_id {
-            let prefix = self.fetch_thread_backfill(root, &msg_id).await;
-            if !prefix.is_empty() {
-                content = format!("{prefix}{content}");
-            }
-            self.participated_threads.write().await.insert(root.clone());
-        } else if let Some(ref eff) = effective_thread {
-            self.participated_threads.write().await.insert(eff.clone());
-            self.backfilled_threads.write().await.insert(eff.clone());
-        }
-
         let author = self.get_user(&author_id).await;
-        if !is_direct_1on1 {
-            let header = self
-                .build_room_context_header(
-                    &ch,
-                    &author,
-                    &msg_id,
-                    &all_mentions,
-                    thread_root_id.as_deref(),
-                )
-                .await;
-            content = format!("{header}{content}");
+        let created_at = msg
+            .get("created_at")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+
+        let item = PendingInboundItem {
+            msg_id,
+            author_id,
+            author,
+            channel: ch,
+            thread_root_id: thread_root_id.clone(),
+            effective_thread,
+            plain_text,
+            all_mentions,
+            direct_mention,
+            created_at,
+        };
+
+        // 1:1 DM: dispatch immediately at 0ms
+        if is_direct_1on1 {
+            self.dispatch_batch(&room_key, vec![item]).await;
+            return;
         }
 
-        let route_key = encode_route_key(&channel_id, effective_thread.as_deref());
-        // In 1-on-1 DMs use the sender's handle; in shared rooms (Group DMs / channels)
-        // use a stable shared room sender key so ZeroClaw keeps all participants in the
-        // SAME room session instead of splitting conversation history per speaker!
-        let sender_key = if is_direct_1on1 {
-            if !author.handle.is_empty() {
-                author.handle.clone()
+        // Shared room (Group DM / channel): staggered jitter + active-typer deference + batching
+        let spawn_waiter = {
+            let mut batches = self.pending_batches.lock().await;
+            if let Some(existing) = batches.get_mut(&room_key) {
+                existing.items.push(item);
+                if direct_mention {
+                    existing.wake_now.notify_one();
+                }
+                None
             } else {
-                author_id.clone()
-            }
-        } else {
-            "room".to_string()
-        };
-
-        {
-            let mut rt = self.route_table.write().await;
-            let target = RouteTarget {
-                channel_id: channel_id.clone(),
-                thread_root_id: effective_thread.clone(),
-            };
-            rt.insert(route_key.clone(), target.clone());
-            rt.insert(sender_key.clone(), target);
-        }
-
-        let payload = json!({
-            "sender": sender_key,
-            "content": content,
-            "thread_id": route_key,
-        });
-        let raw_bytes = match serde_json::to_vec(&payload) {
-            Ok(b) => b,
-            Err(e) => {
-                error!("failed to serialize webhook payload: {e}");
-                return;
+                let wake_now = Arc::new(Notify::new());
+                batches.insert(
+                    room_key.clone(),
+                    PendingRoomBatch {
+                        items: vec![item],
+                        wake_now: Arc::clone(&wake_now),
+                    },
+                );
+                Some(wake_now)
             }
         };
-        let sig = sign_webhook_body(&self.cfg.zeroclaw_webhook_secret, &raw_bytes);
 
-        match self
-            .http
-            .post(&self.cfg.zeroclaw_webhook_url)
-            .header("Content-Type", "application/json")
-            .header("X-Webhook-Signature", sig)
-            .body(raw_bytes)
-            .send()
-            .await
-        {
-            Ok(resp) if resp.status().is_success() => {
-                debug!("forwarded message {} -> ZeroClaw ({})", msg_id, resp.status());
-            }
-            Ok(resp) => {
-                let st = resp.status();
-                let txt = resp.text().await.unwrap_or_default();
-                warn!("ZeroClaw webhook returned HTTP {st}: {}", &txt[..txt.len().min(300)]);
-            }
-            Err(e) => {
-                warn!("failed to deliver message {} to ZeroClaw webhook: {e}", msg_id);
-            }
+        if let Some(wake_now) = spawn_waiter {
+            let recently_participated = self
+                .last_spoke_at
+                .read()
+                .await
+                .get(&room_key)
+                .map(|t| t.elapsed() < Duration::from_secs(300))
+                .unwrap_or(false);
+
+            let initial_delay_ms = compute_stagger_delay_ms(
+                false,
+                direct_mention,
+                recently_participated,
+                self.cfg.stagger_min_ms,
+                self.cfg.stagger_max_ms,
+                rand_unit(),
+            );
+
+            let state = Arc::clone(self);
+            let rk = room_key.clone();
+            let cid = channel_id.clone();
+            let tid = thread_root_id.clone();
+            tokio::spawn(async move {
+                let started = Instant::now();
+                if initial_delay_ms > 0 {
+                    tokio::select! {
+                        _ = tokio::time::sleep(Duration::from_millis(initial_delay_ms)) => {}
+                        _ = wake_now.notified() => {}
+                    }
+                }
+
+                // Active typer deference loop (skip if any buffered message directly mentioned us)
+                let hold_max = Duration::from_millis(state.cfg.typing_hold_max_ms);
+                loop {
+                    let has_direct = {
+                        let batches = state.pending_batches.lock().await;
+                        batches
+                            .get(&rk)
+                            .map(|b| b.items.iter().any(|i| i.direct_mention))
+                            .unwrap_or(false)
+                    };
+                    if has_direct || state.cfg.typing_hold_max_ms == 0 {
+                        break;
+                    }
+                    let elapsed = started.elapsed();
+                    if elapsed >= hold_max {
+                        break;
+                    }
+                    if !state.is_peer_typing(&rk, &cid, tid.as_deref()).await {
+                        break;
+                    }
+                    let remaining = hold_max.saturating_sub(elapsed);
+                    let step_ms = 3500 + (rand_unit() * 2000.0).round() as u64;
+                    let wait = Duration::from_millis(step_ms).min(remaining);
+                    debug!(
+                        "peer actively typing in {}; deferring turn by {}ms",
+                        rk,
+                        wait.as_millis()
+                    );
+                    tokio::select! {
+                        _ = tokio::time::sleep(wait) => {}
+                        _ = wake_now.notified() => break,
+                    }
+                }
+
+                let drained = {
+                    let mut batches = state.pending_batches.lock().await;
+                    batches.remove(&rk).map(|b| b.items).unwrap_or_default()
+                };
+                if !drained.is_empty() {
+                    state.dispatch_batch(&rk, drained).await;
+                }
+            });
         }
     }
 }
@@ -800,16 +1382,6 @@ async fn handle_outbound(
     State(state): State<Arc<SharedState>>,
     Json(payload): Json<ZeroClawOutboundPayload>,
 ) -> (StatusCode, Json<Value>) {
-    if is_silent_no_reply(&payload.content) {
-        debug!("suppressed silent NO_REPLY from ZeroClaw");
-        return (StatusCode::OK, Json(json!({ "ok": true, "suppressed": true })));
-    }
-    if is_internal_notice(&payload.content) {
-        let preview = payload.content.lines().next().unwrap_or("").trim();
-        warn!("suppressed internal health/provider notice from ZeroClaw: {}", &preview[..preview.len().min(140)]);
-        return (StatusCode::OK, Json(json!({ "ok": true, "suppressed": true })));
-    }
-
     // Resolve target channel & thread_root_id from thread_id or recipient
     let route = {
         let table = state.route_table.read().await;
@@ -825,6 +1397,44 @@ async fn handle_outbound(
             })
     };
 
+    let mut content = payload.content.clone();
+    let (reaction, remaining_text) = extract_reaction_directive(&content);
+    if let Some((emoji, shortcode)) = reaction {
+        let target_msg_id = {
+            let last_ids = state.last_inbound_msg_id.read().await;
+            payload
+                .thread_id
+                .as_deref()
+                .and_then(|k| last_ids.get(k).cloned())
+                .or_else(|| {
+                    route.as_ref().and_then(|r| {
+                        let rk = make_room_key(&r.channel_id, r.thread_root_id.as_deref());
+                        last_ids.get(&rk).cloned()
+                    })
+                })
+        };
+        if let Some(mid) = target_msg_id {
+            let react_path = format!("/v1/messages/{mid}/reactions");
+            let react_body = json!({ "emoji": emoji, "shortcode": shortcode });
+            let _ = state.api_post(&react_path, &react_body).await;
+        }
+        if remaining_text.is_empty() || is_silent_no_reply(&remaining_text) {
+            debug!("handled reaction-only directive {} from ZeroClaw", emoji);
+            return (StatusCode::OK, Json(json!({ "ok": true, "reacted": true })));
+        }
+        content = remaining_text;
+    }
+
+    if is_silent_no_reply(&content) {
+        debug!("suppressed silent NO_REPLY from ZeroClaw");
+        return (StatusCode::OK, Json(json!({ "ok": true, "suppressed": true })));
+    }
+    if is_internal_notice(&content) {
+        let preview = content.lines().next().unwrap_or("").trim();
+        warn!("suppressed internal health/provider notice from ZeroClaw: {}", &preview[..preview.len().min(140)]);
+        return (StatusCode::OK, Json(json!({ "ok": true, "suppressed": true })));
+    }
+
     let Some(target) = route else {
         warn!(
             "cannot resolve BotBrain Chat route for outbound ZeroClaw reply (thread_id={:?}, recipient={:?})",
@@ -837,7 +1447,7 @@ async fn handle_outbound(
     };
 
     let body = json!({
-        "body": markdown_to_richtext(&payload.content),
+        "body": markdown_to_richtext(&content),
         "thread_root_id": target.thread_root_id,
         "broadcast_to_channel": false,
         "client_mutation_id": Uuid::new_v4().to_string(),
@@ -851,6 +1461,7 @@ async fn handle_outbound(
                 .thread_root_id
                 .clone()
                 .unwrap_or_else(|| target.channel_id.clone());
+            let room_key = make_room_key(&target.channel_id, target.thread_root_id.as_deref());
             {
                 let mut map = state.unmentioned_reply_times.write().await;
                 let now = Instant::now();
@@ -858,6 +1469,11 @@ async fn handle_outbound(
                 recent.retain(|t| now.duration_since(*t) < Duration::from_secs(60));
                 recent.push(now);
             }
+            state
+                .last_spoke_at
+                .write()
+                .await
+                .insert(room_key, Instant::now());
             if let Some(root) = target.thread_root_id {
                 state.participated_threads.write().await.insert(root);
             }
@@ -917,6 +1533,8 @@ async fn run_ws_loop(state: Arc<SharedState>, mut last_event_seq: Option<i64>) {
                 let handle = state.bot_handle.read().await.clone();
                 info!("WebSocket live for @{} (after_seq={:?})", handle, last_event_seq);
                 let (mut sink, mut stream) = ws_stream.split();
+                let (typing_tx, mut typing_rx) = mpsc::unbounded_channel::<String>();
+                *state.ws_typing_tx.write().await = Some(typing_tx);
 
                 let mut ping_interval = tokio::time::interval(Duration::from_secs(25));
                 ping_interval.tick().await;
@@ -925,6 +1543,11 @@ async fn run_ws_loop(state: Arc<SharedState>, mut last_event_seq: Option<i64>) {
                     tokio::select! {
                         _ = ping_interval.tick() => {
                             if sink.send(WsMessage::Text(r#"{"type":"ping"}"#.into())).await.is_err() {
+                                break;
+                            }
+                        }
+                        Some(outbound_ws) = typing_rx.recv() => {
+                            if sink.send(WsMessage::Text(outbound_ws.into())).await.is_err() {
                                 break;
                             }
                         }
@@ -954,6 +1577,20 @@ async fn run_ws_loop(state: Arc<SharedState>, mut last_event_seq: Option<i64>) {
                                                 state.users.write().await.insert(u.id.clone(), u);
                                             }
                                         }
+                                    } else if et == "typing_started" {
+                                        if let Some(p) = payload {
+                                            let cid = p.get("channel_id").and_then(|v| v.as_str()).unwrap_or("");
+                                            let uid = p.get("user_id").and_then(|v| v.as_str()).unwrap_or("");
+                                            let tid = p.get("thread_root_id").and_then(|v| v.as_str()).filter(|s| !s.is_empty());
+                                            let bot_uid = state.bot_user_id.read().await.clone();
+                                            if !cid.is_empty() && !uid.is_empty() && uid != bot_uid {
+                                                let rk = make_room_key(cid, tid);
+                                                let mut map = state.peer_typing.write().await;
+                                                map.entry(rk)
+                                                    .or_default()
+                                                    .insert(uid.to_string(), Instant::now() + Duration::from_millis(5500));
+                                            }
+                                        }
                                     } else if et == "message_created" {
                                         if let Some(msg) = payload.and_then(|p| p.get("message")).cloned() {
                                             let st = Arc::clone(&state);
@@ -979,6 +1616,7 @@ async fn run_ws_loop(state: Arc<SharedState>, mut last_event_seq: Option<i64>) {
                         }
                     }
                 }
+                *state.ws_typing_tx.write().await = None;
             }
             Err(e) => {
                 warn!("WebSocket connect failed: {e}; retrying in {}s", backoff_secs);
@@ -1026,6 +1664,12 @@ async fn main() {
         backfilled_threads: RwLock::new(HashSet::new()),
         initialized_sessions: RwLock::new(HashMap::new()),
         unmentioned_reply_times: RwLock::new(HashMap::new()),
+        last_spoke_at: RwLock::new(HashMap::new()),
+        peer_typing: RwLock::new(HashMap::new()),
+        last_inbound_msg_id: RwLock::new(HashMap::new()),
+        room_locks: RwLock::new(HashMap::new()),
+        pending_batches: Mutex::new(HashMap::new()),
+        ws_typing_tx: RwLock::new(None),
         route_table: RwLock::new(HashMap::new()),
     });
 
@@ -1143,5 +1787,52 @@ mod tests {
         let r2 = parse_route_key(&k2).unwrap();
         assert_eq!(r2.channel_id, cid);
         assert_eq!(r2.thread_root_id.as_deref(), Some(tid));
+    }
+
+    #[test]
+    fn direct_vs_broadcast_mentions() {
+        let ast = json!({"blocks": [{"type": "mention", "user_id": "u-123"}]});
+        assert!(is_direct_mention("Hey @ada please check", None, "ada", "u-123"));
+        assert!(is_direct_mention("Hey there", Some(&ast), "ada", "u-123"));
+        assert!(!is_direct_mention("Hey @here check this", None, "ada", "u-123"));
+        assert!(!is_direct_mention("Hey @channel update", None, "ada", "u-123"));
+        assert!(!is_direct_mention("Hey @everyone!", None, "ada", "u-123"));
+
+        assert!(is_mentioned("Hey @here check this", None, "ada", "u-123"));
+        assert!(is_mentioned("Hey @channel update", None, "ada", "u-123"));
+        assert!(!is_mentioned("Hey @grace only", None, "ada", "u-123"));
+    }
+
+    #[test]
+    fn staggered_jitter_calculation() {
+        assert_eq!(compute_stagger_delay_ms(true, false, false, 2000, 10000, 0.5), 0);
+        assert_eq!(compute_stagger_delay_ms(false, true, false, 2000, 10000, 0.5), 0);
+        assert_eq!(compute_stagger_delay_ms(false, false, true, 2000, 10000, 0.5), 2350);
+        assert_eq!(compute_stagger_delay_ms(false, false, false, 2000, 10000, 0.0), 2000);
+        assert_eq!(compute_stagger_delay_ms(false, false, false, 2000, 10000, 1.0), 10000);
+    }
+
+    #[test]
+    fn reaction_directive_parsing() {
+        let (r1, rem1) = extract_reaction_directive("[[REACT:👍]]");
+        assert_eq!(r1, Some(("👍".to_string(), "thumbsup".to_string())));
+        assert_eq!(rem1, "");
+
+        let (r2, rem2) = extract_reaction_directive("[[REACT:white_check_mark]] Done!");
+        assert_eq!(r2, Some(("✅".to_string(), "white_check_mark".to_string())));
+        assert_eq!(rem2, "Done!");
+    }
+
+    #[test]
+    fn live_room_tail_formatting() {
+        let tail = format_live_room_tail(
+            &["- Grace (@grace): Already answered!".to_string()],
+            &["Nikola (@nikola)".to_string()],
+        );
+        assert!(tail.contains("[room activity while you waited]"));
+        assert!(tail.contains("- Grace (@grace): Already answered!"));
+        assert!(tail.contains("[[REACT:👍]]"));
+        assert!(tail.contains("NO_REPLY"));
+        assert!(tail.contains("[currently typing: Nikola (@nikola)]"));
     }
 }

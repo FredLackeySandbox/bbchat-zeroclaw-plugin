@@ -35,13 +35,16 @@ fi
 echo "Building bbchat-zeroclaw (release)..."
 (cd "${SCRIPT_DIR}" && cargo build --release)
 
-mkdir -p "${BIN_DIR}" "${ZC_CONFIG_DIR}/workspace/skills/bbchat-zeroclaw-skill"
+mkdir -p "${BIN_DIR}" "${ZC_CONFIG_DIR}/workspace/skills/bbchat-zeroclaw-skill" "${ZC_CONFIG_DIR}/workspace/skills/bbchat-etiquette"
 cp "${SCRIPT_DIR}/target/release/bbchat-zeroclaw" "${BIN_DIR}/bbchat-zeroclaw"
 chmod +x "${BIN_DIR}/bbchat-zeroclaw"
 cp "${SCRIPT_DIR}/skills/bbchat-zeroclaw-skill/SKILL.md" "${ZC_CONFIG_DIR}/workspace/skills/bbchat-zeroclaw-skill/SKILL.md"
+if [ -f "${SCRIPT_DIR}/skills/bbchat-etiquette/SKILL.md" ]; then
+  cp "${SCRIPT_DIR}/skills/bbchat-etiquette/SKILL.md" "${ZC_CONFIG_DIR}/workspace/skills/bbchat-etiquette/SKILL.md"
+fi
 
 echo "Installed bbchat-zeroclaw -> ${BIN_DIR}/bbchat-zeroclaw"
-echo "Installed skill          -> ${ZC_CONFIG_DIR}/workspace/skills/bbchat-zeroclaw-skill/SKILL.md"
+echo "Installed skills         -> ${ZC_CONFIG_DIR}/workspace/skills/bbchat-zeroclaw-skill/SKILL.md & bbchat-etiquette/SKILL.md"
 echo ""
 echo "Next steps:"
 echo "  1. Enable [channels.webhook.bbchat] in ${ZC_CONFIG_DIR}/config.toml (see README.md)."

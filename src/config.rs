@@ -20,6 +20,9 @@ pub struct BridgeConfig {
     pub allowed_channels: HashSet<String>,
     pub thread_backfill_limit: usize,
     pub max_unmentioned_burst: usize,
+    pub stagger_min_ms: u64,
+    pub stagger_max_ms: u64,
+    pub typing_hold_max_ms: u64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -147,6 +150,18 @@ impl BridgeConfig {
                 .ok()
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(6),
+            stagger_min_ms: env::var("BBCHAT_STAGGER_MIN_MS")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(2000),
+            stagger_max_ms: env::var("BBCHAT_STAGGER_MAX_MS")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(10_000),
+            typing_hold_max_ms: env::var("BBCHAT_TYPING_HOLD_MAX_MS")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(20_000),
         })
     }
 }
