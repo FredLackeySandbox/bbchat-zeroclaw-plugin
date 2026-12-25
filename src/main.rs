@@ -2,6 +2,8 @@ mod config;
 mod richtext;
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::fs;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -25,6 +27,50 @@ use crate::config::BridgeConfig;
 use crate::richtext::markdown_to_richtext;
 
 type HmacSha256 = Hmac<Sha256>;
+
+const BBCHAT_CLIENT_ID: &str = "bbchat-zeroclaw/0.1.0";
+const INSTALLATION_ID_FILENAME: &str = ".bbchat-installation-id";
+
+pub fn normalize_installation_id(raw: &str) -> Option<String> {
+    let cleaned = raw.trim().to_ascii_uppercase();
+    let len = cleaned.len();
+    if (6..=16).contains(&len) && cleaned.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        Some(cleaned)
+    } else {
+        None
+    }
+}
+
+pub fn load_installation_id(state_dir: &Path, env_override: Option<&str>) -> Option<String> {
+    if let Some(ov) = env_override.and_then(normalize_installation_id) {
+        return Some(ov);
+    }
+    let path = state_dir.join(INSTALLATION_ID_FILENAME);
+    let raw = fs::read_to_string(path).ok()?;
+    normalize_installation_id(&raw)
+}
+
+pub fn save_installation_id(state_dir: &Path, raw: &str) -> Option<String> {
+    let norm = normalize_installation_id(raw)?;
+    if fs::create_dir_all(state_dir).is_ok() {
+        let _ = fs::write(state_dir.join(INSTALLATION_ID_FILENAME), format!("{norm}\n"));
+    }
+    Some(norm)
+}
+
+pub fn build_ws_hello_frame(client_id: &str, installation_id: Option<&str>) -> Value {
+    match installation_id.and_then(normalize_installation_id) {
+        Some(id) => json!({
+            "type": "hello",
+            "client": client_id,
+            "installation_id": id,
+        }),
+        None => json!({
+            "type": "hello",
+            "client": client_id,
+        }),
+    }
+}
 
 const INTERNAL_NOTICE_PREFIXES: &[&str] = &[
     "⚡ interrupting current task",
@@ -128,6 +174,7 @@ struct PendingRoomBatch {
 struct SharedState {
     cfg: BridgeConfig,
     http: Client,
+    installation_id: RwLock<Option<String>>,
     bot_user_id: RwLock<String>,
     bot_handle: RwLock<String>,
     bot_display_name: RwLock<String>,
@@ -499,15 +546,37 @@ fn parse_route_key(key: &str) -> Option<RouteTarget> {
 }
 
 impl SharedState {
+    async fn capture_installation_id(&self, raw: Option<&str>) {
+        let Some(candidate) = raw else { return };
+        if self.installation_id.read().await.is_some() {
+            return;
+        }
+        if let Some(norm) = save_installation_id(&self.cfg.state_dir, candidate) {
+            *self.installation_id.write().await = Some(norm);
+        }
+    }
+
     async fn api_get(&self, path: &str) -> Result<Value, String> {
         let url = format!("{}{}", self.cfg.bbchat_url, path);
-        let resp = self
+        let mut req = self
             .http
             .get(&url)
             .bearer_auth(&self.cfg.bbchat_token)
+            .header("X-BBChat-Client", BBCHAT_CLIENT_ID)
+            .header(reqwest::header::USER_AGENT, BBCHAT_CLIENT_ID);
+        if let Some(inst_id) = self.installation_id.read().await.clone() {
+            req = req.header("X-BBChat-Installation-Id", inst_id);
+        }
+        let resp = req
             .send()
             .await
             .map_err(|e| format!("GET {path} error: {e}"))?;
+        let resp_inst = resp
+            .headers()
+            .get("x-bbchat-installation-id")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        self.capture_installation_id(resp_inst.as_deref()).await;
         if !resp.status().is_success() {
             let status = resp.status();
             let text = resp.text().await.unwrap_or_default();
@@ -520,14 +589,26 @@ impl SharedState {
 
     async fn api_post(&self, path: &str, body: &Value) -> Result<Value, String> {
         let url = format!("{}{}", self.cfg.bbchat_url, path);
-        let resp = self
+        let mut req = self
             .http
             .post(&url)
             .bearer_auth(&self.cfg.bbchat_token)
-            .json(body)
+            .header("X-BBChat-Client", BBCHAT_CLIENT_ID)
+            .header(reqwest::header::USER_AGENT, BBCHAT_CLIENT_ID)
+            .json(body);
+        if let Some(inst_id) = self.installation_id.read().await.clone() {
+            req = req.header("X-BBChat-Installation-Id", inst_id);
+        }
+        let resp = req
             .send()
             .await
             .map_err(|e| format!("POST {path} error: {e}"))?;
+        let resp_inst = resp
+            .headers()
+            .get("x-bbchat-installation-id")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        self.capture_installation_id(resp_inst.as_deref()).await;
         if !resp.status().is_success() {
             let status = resp.status();
             let text = resp.text().await.unwrap_or_default();
@@ -1533,6 +1614,11 @@ async fn run_ws_loop(state: Arc<SharedState>, mut last_event_seq: Option<i64>) {
                 let handle = state.bot_handle.read().await.clone();
                 info!("WebSocket live for @{} (after_seq={:?})", handle, last_event_seq);
                 let (mut sink, mut stream) = ws_stream.split();
+                let inst_id = state.installation_id.read().await.clone();
+                let hello_frame = build_ws_hello_frame(BBCHAT_CLIENT_ID, inst_id.as_deref());
+                let _ = sink
+                    .send(WsMessage::Text(hello_frame.to_string().into()))
+                    .await;
                 let (typing_tx, mut typing_rx) = mpsc::unbounded_channel::<String>();
                 *state.ws_typing_tx.write().await = Some(typing_tx);
 
@@ -1650,9 +1736,13 @@ async fn main() {
         .build()
         .expect("failed to build HTTP client");
 
+    let initial_installation_id =
+        load_installation_id(&cfg.state_dir, cfg.installation_id.as_deref());
+
     let state = Arc::new(SharedState {
         cfg: cfg.clone(),
         http,
+        installation_id: RwLock::new(initial_installation_id),
         bot_user_id: RwLock::new(String::new()),
         bot_handle: RwLock::new(String::new()),
         bot_display_name: RwLock::new(String::new()),
@@ -1691,6 +1781,10 @@ async fn main() {
         error!("failed to authenticate with BotBrain Chat at {}", cfg.bbchat_url);
         std::process::exit(1);
     };
+
+    state
+        .capture_installation_id(who.get("installation_id").and_then(|v| v.as_str()))
+        .await;
 
     let user = &who["user"];
     let uid = user["id"].as_str().unwrap_or("").to_string();
@@ -1834,5 +1928,52 @@ mod tests {
         assert!(tail.contains("[[REACT:👍]]"));
         assert!(tail.contains("NO_REPLY"));
         assert!(tail.contains("[currently typing: Nikola (@nikola)]"));
+    }
+
+    #[test]
+    fn client_id_and_installation_id_persistence() {
+        assert_eq!(BBCHAT_CLIENT_ID, "bbchat-zeroclaw/0.1.0");
+        assert_eq!(
+            normalize_installation_id("  k7m9p2x4qr\n").as_deref(),
+            Some("K7M9P2X4QR")
+        );
+        assert_eq!(normalize_installation_id("short"), None);
+        assert_eq!(normalize_installation_id("bad-id!"), None);
+        assert_eq!(normalize_installation_id("AAAAAAAAAAAAAAAAA"), None);
+
+        let tmp = std::env::temp_dir().join(format!("bbchat-zeroclaw-test-{}", Uuid::new_v4()));
+        assert_eq!(load_installation_id(&tmp, None), None);
+        assert_eq!(
+            save_installation_id(&tmp, "k7m9p2x4qr").as_deref(),
+            Some("K7M9P2X4QR")
+        );
+        assert_eq!(
+            fs::read_to_string(tmp.join(INSTALLATION_ID_FILENAME))
+                .unwrap()
+                .trim(),
+            "K7M9P2X4QR"
+        );
+        assert_eq!(
+            load_installation_id(&tmp, None).as_deref(),
+            Some("K7M9P2X4QR")
+        );
+        assert_eq!(
+            load_installation_id(&tmp, Some("abc12345")).as_deref(),
+            Some("ABC12345")
+        );
+        let _ = fs::remove_dir_all(&tmp);
+
+        assert_eq!(
+            build_ws_hello_frame(BBCHAT_CLIENT_ID, None),
+            json!({ "type": "hello", "client": "bbchat-zeroclaw/0.1.0" })
+        );
+        assert_eq!(
+            build_ws_hello_frame(BBCHAT_CLIENT_ID, Some("k7m9p2x4qr")),
+            json!({
+                "type": "hello",
+                "client": "bbchat-zeroclaw/0.1.0",
+                "installation_id": "K7M9P2X4QR"
+            })
+        );
     }
 }

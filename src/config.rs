@@ -23,6 +23,8 @@ pub struct BridgeConfig {
     pub stagger_min_ms: u64,
     pub stagger_max_ms: u64,
     pub typing_hold_max_ms: u64,
+    pub state_dir: PathBuf,
+    pub installation_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -162,6 +164,30 @@ impl BridgeConfig {
                 .ok()
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(20_000),
+            state_dir: env::var("BBCHAT_STATE_DIR")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .map(PathBuf::from)
+                .or_else(|| {
+                    env::var("ZEROCLAW_CONFIG_DIR")
+                        .ok()
+                        .filter(|s| !s.trim().is_empty())
+                        .map(PathBuf::from)
+                })
+                .or_else(|| {
+                    env::var("ZEROCLAW_WORKSPACE_DIR")
+                        .ok()
+                        .filter(|s| !s.trim().is_empty())
+                        .map(PathBuf::from)
+                })
+                .unwrap_or_else(|| {
+                    let home = env::var("HOME").unwrap_or_else(|_| ".".to_string());
+                    PathBuf::from(home).join(".zeroclaw")
+                }),
+            installation_id: env::var("BBCHAT_INSTALLATION_ID")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
         })
     }
 }
